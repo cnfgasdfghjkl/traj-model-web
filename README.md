@@ -46,7 +46,9 @@ traj-app/
 │   └── trajectories_64.json (legacy 64-point copy created when upgrading data)
 ├── outputs/                generated test PNGs
 ├── models/
-│   └── traj_model_300k.pth sample trained checkpoint (300,169 params, 1200 steps)
+│   ├── traj_model_300k.pth.b64 sample checkpoint as base64 text (300,169 params, 1200 steps)
+│   ├── traj_model_300k.pth     placeholder notice (binary .pth must be decoded first)
+│   └── decode_checkpoint.py    helper: base64 -> real .pth
 └── model.pth               current server checkpoint
 ```
 
@@ -145,8 +147,20 @@ disp = sample_displacements_batch(m, ctx, n_steps=255, temperature=1.0)
 pts = displacements_to_points(disp[0])   # (256, 2) pixel polyline
 ```
 
-The sample checkpoint `models/traj_model_300k.pth` has 300,169 parameters and
-was trained for 1200 steps.
+The sample checkpoint `models/traj_model_300k.pth.b64` has 300,169 parameters
+(hidden=166) and was trained for 1200 steps. It is stored as **base64 text**
+because GitHub's text file API cannot carry binary files. Decode it first:
+
+```bash
+python models/decode_checkpoint.py models/traj_model_300k.pth.b64 models/traj_model_300k.pth
+# or: base64 -d models/traj_model_300k.pth.b64 > models/traj_model_300k.pth
+```
+
+Then:
+
+```python
+ckpt = torch.load("models/traj_model_300k.pth", map_location="cpu", weights_only=True)
+```
 
 ## API
 
