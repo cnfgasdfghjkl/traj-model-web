@@ -1,24 +1,21 @@
 # Sample checkpoints
 
-`traj_model_300k.pth` - trained sample, 300,169 parameters (hidden=166), 1200 steps, 256-point version.
+`traj_model_300k.pth.b64` is the sample checkpoint stored as **base64 text**
+(GitHub's text file API cannot carry binary). 300,169 parameters (hidden=166),
+trained for 1200 steps, 256-point model.
 
-Download the real binary file with:
-
-```bash
-curl -L -o traj_model_300k.pth https://raw.githubusercontent.com/cnfgasdfghjkl/traj-model-web/main/models/traj_model_300k.pth
-```
-
-Note: the file in this repository is stored as **base64 text** (GitHub uploads via the
-text API). Decode it after downloading:
+Decode to a real `.pth`:
 
 ```bash
-base64 -d traj_model_300k.pth > traj_model_300k.bin.pth
+python models/decode_checkpoint.py models/traj_model_300k.pth.b64 models/traj_model_300k.pth
+# or:
+base64 -d models/traj_model_300k.pth.b64 > models/traj_model_300k.pth
 ```
 
-Or load it in Python:
+Load:
 
 ```python
-import base64, io, torch
-raw = base64.b64decode(open("traj_model_300k.pth", "rb").read())
-ckpt = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+import torch
+ckpt = torch.load("models/traj_model_300k.pth", map_location="cpu", weights_only=True)
+print(ckpt["hidden"], ckpt["params"], ckpt["steps"])
 ```
