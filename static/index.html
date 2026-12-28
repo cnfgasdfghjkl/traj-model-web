@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sliding Trajectory Generator</title>
+<style>
+  :root { --bg:#0b0b0f; --panel:#13131b; --line:#262633; --text:#e8e8ef; --muted:#8d8da0; --accent:#4c6ef5; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; background:var(--bg); color:var(--text); font-family: system-ui, -apple-system, "PingFang SC", "Noto Sans SC", sans-serif; }
+  body { min-height:100dvh; display:flex; flex-direction:column; align-items:center; }
+  header { width:100%; max-width:560px; padding:12px 14px 8px; }
+  h1 { font-size:16px; margin:0 0 10px; font-weight:600; letter-spacing:.01em; }
+  h1 small { font-weight:400; color:var(--muted); font-size:12px; margin-left:6px; }
+  .stats { display:flex; gap:8px; }
+  .stat { flex:1; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:8px 10px; }
+  .stat .k { font-size:11px; color:var(--muted); }
+  .stat .v { font-size:19px; font-weight:650; font-variant-numeric: tabular-nums; margin-top:2px; }
+  .actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  button { flex:1; min-width:92px; appearance:none; border:1px solid var(--line); background:var(--panel); color:var(--text);
+           font-size:14px; font-weight:600; padding:11px 8px; border-radius:10px; cursor:pointer; touch-action: manipulation; }
+  button:active { transform: scale(.985); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); }
+  .stage { position:relative; width:min(92vw, 512px); aspect-ratio:1/1; margin:12px 0 6px; touch-action:none; }
+  canvas { width:100%; height:100%; display:block; background:#000; border-radius:12px; border:1px solid var(--line); touch-action:none; }
+  .stage .hint { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#55556b; font-size:14px; pointer-events:none; text-align:center; padding:20px; }
+  .msg { width:min(92vw,512px); min-height:44px; font-size:13px; color:var(--muted); display:flex; align-items:center; justify-content:center; gap:8px; text-align:center; padding:2px 6px 18px; }
+  .msg b { color:#d7d7e6; font-weight:600; }
+  .msg.err { color:#ff8f8f; }
+  .msg .spin { width:13px; height:13px; border:2px solid #2c2c3c; border-top-color:var(--accent); border-radius:50%; animation:sp .8s linear infinite; }
+  @keyframes sp { to { transform: rotate(360deg); } }
+  .foot { color:#5d5d73; font-size:11px; padding-bottom:20px; }
+  .sizebar { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:12px; color:var(--muted); }
+  .sizebar label { white-space:nowrap; }
+  .sizebar select { flex:1; background:var(--panel); color:var(--text); border:1px solid var(--line);
+                    border-radius:9px; padding:9px 8px; font-size:13px; }
+  .sizebar button { flex:0 0 auto; min-width:72px; padding:9px 10px; font-size:13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sliding Trajectory Generator <small>TrajModel · 10K–1M params</small></h1>
+  <div class="stats">
+    <div class="stat"><div class="k">Training steps</div><div class="v" id="steps">0</div></div>
+    <div class="stat"><div class="k">Trajectories collected</div><div class="v" id="count">0</div></div>
+  </div>
+  <div class="sizebar">
+    <label for="sizeSel">Model size</label>
+    <select id="sizeSel">
+      <option value="10000">10K</option>
+      <option value="30000">30K</option>
+      <option value="100000">100K</option>
+      <option value="300000">300K</option>
+      <option value="800000">800K</option>
+      <option value="1000000" selected>1M</option>
+    </select>
+    <button id="applySize">Apply</button>
+  </div>
+  <div class="actions">
+    <button class="primary" id="submit" disabled>Submit / Train</button>
+    <button id="test" disabled>Test</button>
+    <button id="download" disabled>Download model</button>
+    <button id="clear">Clear</button>
+  </div>
+</header>
+
+<div class="stage" id="stage">
+  <canvas id="cv" width="512" height="512"></canvas>
+  <div class="hint" id="hint">Draw a horizontal line on the canvas (3 trajectories per round)</div>
+</div>
+<div class="msg" id="msg">Draw a horizontal line on the canvas, then click "Submit / Train"</div>
+<div class="foot"><span id="params">-</span> parameters · 30 steps per round · trajectories resampled to 256 points · <span id="saveState">model saved in this browser</span></div>
+
+<script>
+(() => {
+  const SIZE = 512;
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const stage = document.getElementById('stage');
+  const hint = document.getElementById('hint');
+  const msg = document.getElementById('msg');
+  const $steps = document.getElementById('steps');
+  const $count = document.getElementById('count');
+  const $submit = document.getElementById('submit');
+  const $test = document.getElementById('test');
+  const $download = document.getElementById('download');
+  const $clear = document.getElementById('clear');
+  const $params = document.getElementById('params');
+  const $saveState = document.getElementById('saveState');
+  const $sizeSel = document.getElementById('sizeSel');
+  const $applySize = document.getElementById('applySize');
+
+  let points = [];        // points recorded for the current stroke: {x,y,t}
+  let drawing = false;
+  let last = null;
+  let busy = false;       // training in progress: block submission
+  let polling = false;
+  let status = { steps:0, count:0, busy:false, params:0 };
+
+  // ---------- Local .pth copy (base64 in localStorage) ----------
+  const LS_KEY = 'traj_model_pth_b64';
+  const LS_META = 'traj_model_pth_meta';
+  function lsSetModel(b64, meta) {
+    try {
+      localStorage.setItem(LS_KEY, b64);
+      localStorage.setItem(LS_META, JSON.stringify(meta));
+      const kb = Math.round((b64.length * 3 / 4) / 1024);
+      $saveState.textContent = 'model saved in this browser (' + kb + ' KB)';
+      return true;
+    } catch (e) {
+      $saveState.textContent = 'this browser cannot store it (' + e.name + ')';
+      return false;
+    }
+  }
+  function lsGetModel() {
+    try {
+      const b64 = localStorage.getItem(LS_KEY);
+      if (!b64) return null;
+      let meta = {};
+      try { meta = JSON.parse(localStorage.getItem(LS_META) || '{}'); } catch (_) {}
+      return { b64, meta };
+    } catch (_) { return null; }
+  }
+  async function saveModelLocal() {
+    try {
+      const r = await fetch('/api/model_b64');
+      const j = await r.json();
+      if (j.ok && j.b64) { lsSetModel(j.b64, { steps: j.steps, count: j.count }); return true; }
+    } catch (_) {}
+    return false;
+  }
+  async function restoreModelLocal() {
+    const m = lsGetModel();
+    if (!m) { $saveState.textContent = 'no model saved in this browser yet'; return; }
+    try {
+      const r = await fetch('/api/model_import', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ b64: m.b64 })
+      });
+      const j = await r.json();
+      if (!j.ok) {
+        if (j.code === 'size_mismatch' || j.code === 'stale') {
+          // Server model changed size or is newer: overwrite the local copy with the server's.
+          try {
+            const r2 = await fetch('/api/model_b64');
+            const j2 = await r2.json();
+            if (j2.ok && j2.b64) {
+              lsSetModel(j2.b64, { steps: j2.steps, count: j2.count });
+              $saveState.textContent = 'synced latest server model (' + Math.round((j2.b64.length * 3 / 4) / 1024) + ' KB)';
+              return;
+            }
+          } catch (_) {}
+          localStorage.removeItem(LS_KEY); localStorage.removeItem(LS_META);
+          $saveState.textContent = 'old local model discarded (' + (j.code === 'size_mismatch' ? 'size changed' : 'server model is newer') + ')';
+          return;
+        }
+        throw new Error(j.error || 'failed');
+      }
+      $saveState.textContent = 'restored model from this browser (' + Math.round((m.b64.length * 3 / 4) / 1024) + ' KB, ' + j.steps + ' steps)';
+    } catch (e) {
+      $saveState.textContent = 'failed to restore local model: ' + e.message;
+    }
+  }
+
+  // ---------- Canvas ----------
+  function clearCanvas() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, SIZE, SIZE);
+    // Guide line: faint dashed line through the centre to help draw a horizontal stroke
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.07)';
+    ctx.setLineDash([6, 8]);
+    ctx.beginPath(); ctx.moveTo(0, SIZE / 2); ctx.lineTo(SIZE, SIZE / 2); ctx.stroke();
+    ctx.restore();
+  }
+  function redraw() {
+    clearCanvas();
+    if (points.length < 2) return;
+    ctx.save();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Pointer coordinates -> canvas coordinates (the canvas is CSS-scaled on phones)
+  function toCanvas(e) {
+    const r = cv.getBoundingClientRect();
+    const x = (e.clientX - r.left) * (SIZE / r.width);
+    const y = (e.clientY - r.top) * (SIZE / r.height);
+    return { x: Math.max(0, Math.min(SIZE, x)), y: Math.max(0, Math.min(SIZE, y)) };
+  }
+
+  function down(e) {
+    if (busy) return;
+    e.preventDefault();
+    try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    drawing = true;
+    points = [];
+    const p = toCanvas(e);
+    points.push({ x: p.x, y: p.y, t: performance.now() });
+    last = p;
+    hint.style.display = 'none';
+    redraw();
+    $submit.disabled = true;
+  }
+  function move(e) {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = toCanvas(e);
+    // Skip points that are too close together (at least 1px apart)
+    if (last && Math.hypot(p.x - last.x, p.y - last.y) < 1) return;
+    points.push({ x: p.x, y: p.y, t: performance.now() });
+    last = p;
+    // Draw only the new segment instead of redrawing the whole stroke
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    const prev = points[points.length - 2];
+    ctx.moveTo(prev.x, prev.y);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  }
+  function up(e) {
+    if (!drawing) return;
+    drawing = false;
+    try { cv.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (points.length >= 2) {
+      $submit.disabled = false;
+      setMsg('Recorded ' + points.length + ' points. Click "Submit / Train".');
+    } else {
+      points = [];
+      redraw();
+      hint.style.display = '';
+    }
+  }
+  cv.addEventListener('pointerdown', down);
+  cv.addEventListener('pointermove', move);
+  cv.addEventListener('pointerup', up);
+  cv.addEventListener('pointercancel', up);
+  cv.addEventListener('pointerleave', up);
+  // Stop the mobile browser from scrolling or zooming the canvas while drawing
+  cv.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+  cv.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+  // ---------- Status / messages ----------
+  function setMsg(html, isErr) {
+    msg.className = 'msg' + (isErr ? ' err' : '');
+    msg.innerHTML = html;
+  }
+  function setBusy(b) {
+    busy = b;
+    $submit.disabled = b || points.length < 2;
+    $test.disabled = b || status.count === 0;
+    $clear.disabled = b;
+    $download.disabled = b || status.steps === 0;
+  }
+  function applyStatus(s) {
+    status = s;
+    $steps.textContent = s.steps;
+    $count.textContent = s.count;
+    if (s.params) $params.textContent = s.params.toLocaleString();
+    if (s.target_params) {
+      const v = String(s.target_params);
+      if ([...$sizeSel.options].some(o => o.value === v)) $sizeSel.value = v;
+    }
+  }
+  async function refresh() {
+    try {
+      const r = await fetch('/api/status');
+      const s = await r.json();
+      if (s.ok) {
+        applyStatus(s);
+        if (!polling) {
+          $test.disabled = s.busy || s.count === 0;
+          $download.disabled = s.busy || s.steps === 0;
+        }
+        if (s.count > 0) hint.style.display = 'none';
+        return s;
+      }
+    } catch (e) { /* network error: stay quiet and retry next time */ }
+    return null;
+  }
+
+  // ---------- Submit / train ----------
+  $submit.addEventListener('click', async () => {
+    if (busy || points.length < 2) return;
+    const payload = { points: points.map(p => [p.x, p.y]) };
+    setBusy(true);
+    setMsg('<span class="spin"></span> Training…');
+    $test.disabled = true; $download.disabled = true;
+    try {
+      const r = await fetch('/api/trajectory', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || 'submit failed');
+      applyStatus(j);
+      if (j.started || j.busy) {
+        pollTraining();
+      } else {
+        // Not enough for a round yet (one round = 3 trajectories): clear the canvas, keep drawing
+        points = [];
+        redraw();
+        hint.style.display = '';
+        setBusy(false);
+        $submit.disabled = true;
+        const left = Math.max(0, (j.trajectories_per_round || 3) - (j.pending || 0));
+        setMsg('Collected <b>' + (j.pending || 1) + '</b>, <b>' + left + '</b> more needed for a round (10 steps each)');
+        $test.disabled = j.count === 0;
+        $download.disabled = j.steps === 0;
+      }
+    } catch (e) {
+      setBusy(false);
+      setMsg('Submit failed: ' + e.message + ' (trajectory kept, you can try again)', true);
+    }
+  });
+
+  async function pollTraining() {
+    if (polling) return;
+    polling = true;
+    const started = Date.now();
+    while (true) {
+      await new Promise(res => setTimeout(res, 350));
+      let s = null;
+      try {
+        const r = await fetch('/api/status');
+        s = await r.json();
+      } catch (_) {}
+      if (s && s.ok) {
+        applyStatus(s);
+        if (s.busy) {
+          setMsg('<span class="spin"></span> Training…  step ' + s.steps);
+          continue;
+        }
+        polling = false;
+        if (s.phase === 'error') {
+          setBusy(false);
+          setMsg('Training error: ' + (s.error || 'unknown') + ' (trajectory kept, you can submit again)', true);
+          return;
+        }
+        // Training complete
+        points = [];
+        redraw();
+        hint.style.display = '';
+        setBusy(false);
+        $submit.disabled = true;
+        const loss = (s.last_loss == null) ? '-' : Number(s.last_loss).toFixed(4);
+        setMsg('Training complete (1 round = 3 trajectories × 10 steps = <b>' + s.last_round_steps + '</b> steps) · loss <b>' + loss +
+               '</b> · canvas cleared, draw another');
+        $test.disabled = s.count === 0;
+        $download.disabled = s.steps === 0;
+        saveModelLocal();
+        return;
+      }
+      // Guard against endless polling
+      if (Date.now() - started > 120000) { polling = false; break; }
+    }
+    polling = false; setBusy(false);
+    setMsg('Status polling timed out; click "Test" or refresh the page to see the result', true);
+  }
+
+  // ---------- Model size ----------
+  $applySize.addEventListener('click', async () => {
+    if (busy) return;
+    const target = Number($sizeSel.value);
+    if (!target) return;
+    if (!confirm('Changing model size re-initializes the weights (collected trajectories are kept). Continue?')) return;
+    setMsg('<span class="spin"></span> Changing model size…');
+    try {
+      const r = await fetch('/api/size', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: target })
+      });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || 'size change failed');
+      applyStatus(j);
+      // Size changed: drop the old-size .pth from the browser so it cannot sync back on reload
+      try { localStorage.removeItem(LS_KEY); localStorage.removeItem(LS_META); } catch (_) {}
+      $saveState.textContent = 'size changed, old browser model cleared (a new one is saved after training)';
+      setMsg('Model size set to <b>' + (j.params || 0).toLocaleString() + '</b> parameters (hidden=' + j.hidden + ')');
+    } catch (e) {
+      setMsg('Size change failed: ' + e.message, true);
+    }
+  });
+
+  // ---------- Test ----------
+  $test.addEventListener('click', async () => {
+    if (busy) return;
+    setMsg('<span class="spin"></span> Generating a test trajectory…');
+    try {
+      const r = await fetch('/api/test', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ n: 1, temperature: 1.0 })
+      });
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || 'generation failed');
+      // Jump to the black background, white line image viewer
+      location.href = j.url;
+    } catch (e) {
+      setMsg('Test failed: ' + e.message, true);
+    }
+  });
+
+  // ---------- Download ----------
+  $download.addEventListener('click', () => {
+    if (status.steps === 0) return;
+    const m = lsGetModel();
+    if (m && m.b64) {
+      // Rebuild a .pth from the base64 kept in this browser (works even if the server is gone)
+      try {
+        const bin = atob(m.b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: 'application/octet-stream' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'traj_model.pth';
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+        return;
+      } catch (e) { /* fallthrough */ }
+    }
+    location.href = '/api/model';
+  });
+
+  // ---------- Clear ----------
+  $clear.addEventListener('click', () => {
+    if (busy) return;
+    points = [];
+    redraw();
+    hint.style.display = '';
+    $submit.disabled = true;
+    setMsg('Canvas cleared, draw a new horizontal line');
+  });
+
+  // ---------- Init ----------
+  clearCanvas();
+  restoreModelLocal().then(() => refresh());
+  // Sync status when the page comes back into view (e.g. after viewing the test image)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refresh();
+  });
+  // Light poll every 5s so submissions from other devices/pages show up
+  setInterval(() => { if (!polling && !busy) refresh(); }, 5000);
+})();
+</script>
+</body>
+</html>
